@@ -1,0 +1,48 @@
+# Goes in the PUBLIC shards repo at: .github/workflows/refresh-sam.yml
+# Monthly + on-demand: download the SAM public extract, shard it, and publish the
+# shards to a "data" branch (served publicly via raw.githubusercontent.com, which
+# the app fetches). Only secret needed: SAM_API_KEY. No app registration.
+name: Refresh SAM shards
+
+on:
+  schedule:
+    - cron: '0 12 10 * *'   # ~08:00 ET on the 10th (public extract is out by the 8th)
+  workflow_dispatch: {}      # lets you trigger it manually / via API (in-app button)
+
+concurrency:
+  group: refresh-sam
+  cancel-in-progress: false
+
+permissions:
+  contents: write            # to push the shards to the data branch
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Download + shard
+        env:
+          SAM_API_KEY: ${{ secrets.SAM_API_KEY }}
+        run: |
+          node download.mjs
+          node shard.mjs
+
+      - name: Publish shards to the data branch
+        run: |
+          mkdir -p pub/shards
+          cp out/shards/*.json pub/shards/
+          echo "{\"generated\":\"$(date -u +%FT%TZ)\",\"count\":$(ls out/shards | wc -l)}" > pub/shards/_meta.json
+          cd pub
+          git init -q -b data
+          git config user.email ci@github
+          git config user.name  refresh-bot
+          git add -A
+          git commit -qm "SAM shards $(date -u +%F)"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" data
