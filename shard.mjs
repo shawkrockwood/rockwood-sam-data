@@ -18,6 +18,7 @@ const OUT = join(HERE, 'out');
 // Where the shard files are written. Default is out/shards; set SAM_SHARD_OUT to a
 // OneDrive-synced SAM Cache folder so the refresh uploads itself (no drag-drop).
 const SHARDS = process.env.SAM_SHARD_OUT || join(OUT, 'shards');
+const MIN_ENTITIES = 500_000; // the 2026-07 extract held 893,254
 
 const g = (f, pos) => (f[pos - 1] ?? '').trim();
 const ymd = (s) => (/^\d{8}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : '');
@@ -43,11 +44,10 @@ async function main() {
   const dat = readdirSync(OUT).filter((x) => x.endsWith('.dat')).map((x) => ({ x, size: statSync(join(OUT, x)).size })).sort((a, b) => b.size - a.size)[0];
   if (!dat) { console.error('No out/*.dat file — run download.mjs first.'); process.exit(1); }
   console.log(`Sharding ${dat.x} (${(dat.size / 1e6).toFixed(1)} MB)…`);
-  rmSync(SHARDS, { recursive: true, force: true });
-  mkdirSync(SHARDS, { recursive: true });
 
   const buckets = new Map(); // prefix -> { UEI: compact }
   let total = 0; let first = true; let tail = '';
+  let badUei = 0; let withCage = 0; let badCage = 0;
 
   await new Promise((resolve, reject) => {
     const s = createReadStream(join(OUT, dat.x), { encoding: 'latin1', highWaterMark: 1 << 20 });
@@ -60,6 +60,8 @@ async function main() {
       const key = c.uei.slice(0, 2).toUpperCase();
       let m = buckets.get(key); if (!m) { m = {}; buckets.set(key, m); }
       m[c.uei] = c.r; total++;
+      if (!/^[A-Z0-9]{12}$/.test(c.uei)) badUei++;
+      if (c.r.c) { withCage++; if (!/^[A-Z0-9]{5}$/.test(c.r.c)) badCage++; }
     };
     s.on('data', (chunk) => {
       const buf = tail + chunk;
@@ -71,6 +73,20 @@ async function main() {
     s.on('error', reject);
   });
 
+  // The publish step force-pushes the data branch, so shards from a file that didn't parse
+  // as SAM Public V2 would replace the last good month. Stop before writing any.
+  const problems = [];
+  if (total < MIN_ENTITIES) problems.push(`only ${total.toLocaleString()} entities (expected ~890K, minimum ${MIN_ENTITIES.toLocaleString()})`);
+  if (badUei > total * 0.01) problems.push(`${badUei.toLocaleString()} values in field ${F.uei} are not 12-character UEIs`);
+  if (badCage > withCage * 0.05) problems.push(`${badCage.toLocaleString()} of ${withCage.toLocaleString()} values in field ${F.cage} are not 5-character CAGE codes`);
+  if (problems.length) {
+    console.error('Extract does not look like SAM Public V2; not writing shards:');
+    for (const p of problems) console.error(`  - ${p}`);
+    process.exit(1);
+  }
+
+  rmSync(SHARDS, { recursive: true, force: true });
+  mkdirSync(SHARDS, { recursive: true });
   let bytes = 0;
   for (const [key, obj] of buckets) {
     const json = JSON.stringify(obj);

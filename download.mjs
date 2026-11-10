@@ -13,9 +13,9 @@
 // Run (bash):        SAM_API_KEY=your_key node scripts/sam-extract/download.mjs
 // Options:  SAM_EXTRACT_DATE=07/2026 (pick a month) · SAM_FORCE=1 (re-download)
 
-import { mkdirSync, createWriteStream, createReadStream, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { join, dirname } from 'node:path';
+import { mkdirSync, createWriteStream, createReadStream, readdirSync, statSync, openSync, readSync, closeSync, renameSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -87,16 +87,68 @@ async function main() {
   const zipPath = join(OUT, `sam_public_${date.replace('/', '-')}.zip`);
   await saveStream(res, zipPath);
   console.log(`  Saved ${zipPath} (${(statSync(zipPath).size / 1e6).toFixed(1)} MB); unzipping…`);
-  // Cross-platform: unzip (Linux/mac/CI) → tar (Windows 10+ bsdtar handles .zip) → PowerShell.
-  const tryExec = (cmd, args) => { try { execFileSync(cmd, args, { stdio: 'ignore' }); return true; } catch { return false; } };
-  if (!tryExec('unzip', ['-o', zipPath, '-d', OUT]) &&
-      !tryExec('tar', ['-xf', zipPath, '-C', OUT])) {
-    execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${OUT}' -Force`], { stdio: 'ignore' });
-  }
+  const dat = extractDataFile(zipPath);
+  if (!dat) process.exit(1);
+  inspect(dat);
+}
 
-  const dat = readdirSync(OUT).filter((x) => x.endsWith('.dat')).map((x) => ({ x, size: statSync(join(OUT, x)).size })).sort((a, b) => b.size - a.size)[0];
-  if (!dat) { console.error('No .dat file after unzip.'); process.exit(1); }
-  inspect(join(OUT, dat.x));
+// Unzips the extract and returns its data file, moved to out/<name>.dat where shard.mjs
+// looks. The data file is the largest non-zip file, wherever it lands: a subfolder, any
+// extension or letter case, or one nested zip down. The zip listing is always printed so
+// a changed layout shows up in the Actions log.
+const MIN_DATA_BYTES = 50e6; // the public extract unzips to ~550 MB
+
+export function extractDataFile(zipPath) {
+  console.log('  Zip contents:');
+  listZip(zipPath);
+  unzip(zipPath, OUT);
+  let data = largestFile(OUT);
+  if (!data || data.size < MIN_DATA_BYTES) {
+    for (const inner of walk(OUT).filter((f) => /\.zip$/i.test(f.path) && resolve(f.path) !== resolve(zipPath))) {
+      console.log(`  Nested zip ${inner.path}; unzipping…`);
+      listZip(inner.path);
+      unzip(inner.path, dirname(inner.path));
+    }
+    data = largestFile(OUT);
+  }
+  if (!data || data.size < MIN_DATA_BYTES) {
+    console.error(`No data file (non-zip, ≥ ${MIN_DATA_BYTES / 1e6} MB) in the extract. Files after unzip:`);
+    for (const f of walk(OUT)) console.error(`  ${f.path} (${(f.size / 1e6).toFixed(1)} MB)`);
+    return null;
+  }
+  const target = join(OUT, basename(data.path).replace(/\.[^.]*$/, '') + '.dat');
+  if (resolve(data.path) !== resolve(target)) {
+    renameSync(data.path, target);
+    console.log(`  Data file ${data.path} → ${target}`);
+  }
+  return target;
+}
+
+// Cross-platform: unzip (Linux/mac/CI) → tar (Windows 10+ bsdtar handles .zip) → PowerShell.
+// unzip exits 1 for warnings with the files still extracted, so 1 counts as success.
+function run(cmd, args, okCodes = [0]) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 26 });
+  return !r.error && okCodes.includes(r.status) ? r.stdout || '' : null;
+}
+function unzip(zip, dest) {
+  if (run('unzip', ['-o', '-qq', zip, '-d', dest], [0, 1]) !== null) return;
+  if (run('tar', ['-xf', zip, '-C', dest]) !== null) return;
+  if (run('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${dest}' -Force`]) !== null) return;
+  throw new Error(`Could not unzip ${zip}`);
+}
+function listZip(zip) {
+  const out = run('unzip', ['-l', zip]) ?? run('tar', ['-tvf', zip]);
+  if (out) console.log(out.trimEnd().split('\n').slice(0, 30).map((l) => `    ${l}`).join('\n'));
+}
+function walk(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) return walk(p);
+    return e.isFile() ? [{ path: p, size: statSync(p).size }] : [];
+  });
+}
+function largestFile(dir) {
+  return walk(dir).filter((f) => !/\.zip$/i.test(f.path)).sort((a, b) => b.size - a.size)[0];
 }
 
 function inspect(path) {
